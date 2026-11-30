@@ -1,0 +1,34 @@
+name: macOS build and tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Unit and repository tests
+        run: bash Scripts/test.sh
+      - name: Build signed application bundle
+        run: bash Scripts/build.sh
+      - name: AppKit and clipboard integration checks
+        run: dist/ClipMind.app/Contents/MacOS/ClipMind --self-test
+      - name: Verify signature and metadata
+        run: |
+          codesign --verify --deep --strict dist/ClipMind.app
+          plutil -lint dist/ClipMind.app/Contents/Info.plist
+      - name: Save application archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ClipMind-macOS
+          path: dist/ClipMind-macOS.zip
+          if-no-files-found: error

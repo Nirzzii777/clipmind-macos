@@ -1,0 +1,12 @@
+{
+  "note": "Справочный пример. Настройки меняются в приложении, ключ API хранится в Связке ключей macOS.",
+  "shortcut": "controlOptionV",
+  "maxItems": 1000,
+  "retentionDays": 30,
+  "maxImageMB": 10,
+  "aiMode": "off",
+  "ollamaEndpoint": "http://127.0.0.1:11434/api/chat",
+  "ollamaModel": "",
+  "cloudEndpoint": "https://api.openai.com/v1/chat/completions",
+  "cloudModel": ""
+}

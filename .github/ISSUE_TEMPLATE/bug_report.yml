@@ -1,0 +1,16 @@
+name: Ошибка
+description: Сообщить о проблеме в ClipMind
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести
+      description: Укажи шаги, ожидаемый результат и что произошло. Не добавляй историю буфера, пароли или ключи.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Версия macOS, ClipMind и тип Mac
+    validations:
+      required: true

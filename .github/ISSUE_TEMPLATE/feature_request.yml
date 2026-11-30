@@ -1,0 +1,10 @@
+name: Идея
+description: Предложить улучшение
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Что хочется упростить
+      description: Опиши сценарий и желаемое поведение без личных данных.
+    validations:
+      required: true

@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+.DS_Store
+dist/
+*.xcuserstate
+.env*
+!.env.example
+*.sqlite*
+*.db*

@@ -1,0 +1,51 @@
+name: Publish macOS release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run core tests
+        run: bash Scripts/test.sh
+      - name: Build universal application and checksum
+        env:
+          CLIPMIND_RELEASE_TAG: ${{ github.ref_name }}
+        run: bash Scripts/package-release.sh "$CLIPMIND_RELEASE_TAG"
+      - name: AppKit and clipboard integration checks
+        run: dist/ClipMind.app/Contents/MacOS/ClipMind --self-test
+      - name: Publish release and attach application
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIPMIND_RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLIPMIND_ASSET="dist/ClipMind-$CLIPMIND_RELEASE_TAG-macOS-universal.zip"
+          RELEASE_FLAGS=()
+          if [[ "$CLIPMIND_RELEASE_TAG" == v0.* || "$CLIPMIND_RELEASE_TAG" == *-* ]]; then
+            RELEASE_FLAGS+=(--prerelease)
+          fi
+          gh release create "$CLIPMIND_RELEASE_TAG" \
+            "$CLIPMIND_ASSET" "$CLIPMIND_ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "ClipMind $CLIPMIND_RELEASE_TAG" \
+            --notes-file "Docs/RELEASE-$CLIPMIND_RELEASE_TAG.md" \
+            "${RELEASE_FLAGS[@]}"

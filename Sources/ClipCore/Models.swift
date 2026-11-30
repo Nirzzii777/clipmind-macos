@@ -83,6 +83,40 @@ public struct ClipSettings: Codable, Equatable, Sendable {
     public var cloudEndpoint = "https://api.openai.com/v1/chat/completions"
     public var cloudModel = ""
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case hasConsented, paused, saveImages, filterSecrets, maxItems, retentionDays, maxImageMB
+        case shortcut, launchAtLogin, excludedApps, aiMode, ollamaModel, cloudEndpoint, cloudModel
+    }
+
+    // Missing keys from older versions keep their defaults without erasing consent,
+    // exclusions or pause. Invalid privacy fields fail closed instead of enabling capture.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hasConsented = (try? c.decode(Bool.self, forKey: .hasConsented)) ?? false
+        paused = (try? c.decode(Bool.self, forKey: .paused)) ?? paused
+        saveImages = (try? c.decode(Bool.self, forKey: .saveImages)) ?? saveImages
+        filterSecrets = (try? c.decode(Bool.self, forKey: .filterSecrets)) ?? filterSecrets
+        maxItems = min(10000, max(100, (try? c.decode(Int.self, forKey: .maxItems)) ?? maxItems))
+        retentionDays = min(365, max(1, (try? c.decode(Int.self, forKey: .retentionDays)) ?? retentionDays))
+        maxImageMB = min(50, max(1, (try? c.decode(Int.self, forKey: .maxImageMB)) ?? maxImageMB))
+        shortcut = (try? c.decode(Shortcut.self, forKey: .shortcut)) ?? shortcut
+        launchAtLogin = (try? c.decode(Bool.self, forKey: .launchAtLogin)) ?? launchAtLogin
+        if c.contains(.excludedApps) {
+            if let apps = try? c.decode([String].self, forKey: .excludedApps) {
+                var seen = Set<String>()
+                excludedApps = apps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty && seen.insert($0).inserted }
+            } else { paused = true }
+        }
+        if c.contains(.paused), (try? c.decode(Bool.self, forKey: .paused)) == nil { paused = true }
+        if c.contains(.filterSecrets), (try? c.decode(Bool.self, forKey: .filterSecrets)) == nil { paused = true }
+        aiMode = (try? c.decode(AIMode.self, forKey: .aiMode)) ?? .off
+        ollamaModel = (try? c.decode(String.self, forKey: .ollamaModel)) ?? ollamaModel
+        cloudEndpoint = (try? c.decode(String.self, forKey: .cloudEndpoint)) ?? cloudEndpoint
+        cloudModel = (try? c.decode(String.self, forKey: .cloudModel)) ?? cloudModel
+    }
 }
 
 public enum ClipError: LocalizedError, Sendable {

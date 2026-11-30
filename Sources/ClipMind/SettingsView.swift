@@ -52,7 +52,8 @@ struct SettingsView: View {
                     .buttonStyle(.plain).accessibilityLabel("Назад к истории")
                 Text("Настройки").font(.system(size: 21, weight: .semibold))
                 Spacer()
-                Text("ClipMind 0.1.0").font(.system(size: 11)).foregroundStyle(.tertiary)
+                Text("ClipMind \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")")
+                    .font(.system(size: 11)).foregroundStyle(.tertiary)
             }.padding(.horizontal, 30).padding(.top, 44).padding(.bottom, 22)
             TabView(selection: $tab) {
                 general.tabItem { Label("Основные", systemImage: "slider.horizontal.3") }.tag(0)
@@ -66,6 +67,7 @@ struct SettingsView: View {
             Section("Всегда под рукой") {
                 Toggle("Запускать при входе в macOS", isOn: Binding(get: { store.settings.launchAtLogin }, set: { store.setLoginItem($0) }))
                 LabeledContent("Статус автозапуска", value: store.loginStatus)
+                if store.loginNeedsApproval { Button("Открыть «Объекты входа»") { store.openLoginSettings() } }
                 Text("Приложение остаётся в строке меню после закрытия окна. Завершить его можно через меню ClipMind.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -144,7 +146,7 @@ struct SettingsView: View {
             Section("Преобразования по запросу") {
                 Picker("Режим", selection: $store.settings.aiMode) {
                     ForEach(AIMode.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
+                }.disabled(store.demo)
                 Text("Без AI доступны очистка пробелов, удаление повторов строк, смена регистра и OCR. Никаких фоновых запросов и отправки истории.")
                     .font(.caption).foregroundStyle(.secondary)
             }

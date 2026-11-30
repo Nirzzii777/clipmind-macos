@@ -62,12 +62,50 @@ enum IntegrationChecks {
             let image = NSImage(size: NSSize(width: 32, height: 32))
             image.lockFocus(); NSColor.systemGreen.setFill(); NSBezierPath(rect: NSRect(x: 0, y: 0, width: 32, height: 32)).fill(); image.unlockFocus()
             guard let tiff = image.tiffRepresentation, let png = PasteboardMonitor.normalizedPNG(tiff, limit: 1_048_576) else { throw ClipError.corruptData }
+            monitor.configure(settings)
+            board.clearContents(); board.setString("Копирование перед быстрым открытием", forType: .string)
+            monitor.prepareForPresentation()
+            guard captured.count == 11 else { throw ClipError.invalidInput("Latest copy missed before presentation") }
+            for policy in ["pause", "clear", "images"] {
+                settings.saveImages = true; monitor.configure(settings)
+                board.clearContents(); board.setData(png, forType: .png); monitor.poll()
+                if policy == "pause" {
+                    settings.paused = true; monitor.configure(settings)
+                    settings.paused = false; monitor.configure(settings)
+                } else if policy == "clear" {
+                    monitor.invalidatePendingCaptures()
+                } else {
+                    settings.saveImages = false; monitor.configure(settings)
+                }
+                await monitor.waitForPendingCaptures()
+                guard captured.count == 11 else { throw ClipError.invalidInput("Pending image survived privacy change: \(policy)") }
+            }
+            settings.saveImages = true; monitor.configure(settings)
+            board.clearContents(); board.setData(png, forType: .png); monitor.poll()
+            await monitor.waitForPendingCaptures()
+            guard captured.count == 12, captured.last?.kind == .image else { throw ClipError.invalidInput("Image capture did not recover") }
+            monitor.stop()
+
+            let ocrImage = NSImage(size: NSSize(width: 640, height: 180))
+            ocrImage.lockFocus()
+            NSColor.white.setFill(); NSBezierPath(rect: NSRect(x: 0, y: 0, width: 640, height: 180)).fill()
+            NSAttributedString(string: "CLIPMIND", attributes: [.font: NSFont.systemFont(ofSize: 54, weight: .semibold), .foregroundColor: NSColor.black])
+                .draw(at: NSPoint(x: 28, y: 65))
+            ocrImage.unlockFocus()
+            guard let ocrTIFF = ocrImage.tiffRepresentation, let ocrPNG = PasteboardMonitor.normalizedPNG(ocrTIFF, limit: 1_048_576) else { throw ClipError.corruptData }
+            let recognized = try await OCRService.recognize(ocrPNG)
+            guard recognized.localizedCaseInsensitiveContains("clipmind") else { throw ClipError.invalidInput("OCR fixture was not recognized") }
+            let cancelledOCR = Task { try await OCRService.recognize(ocrPNG) }
+            cancelledOCR.cancel()
+            do { _ = try await cancelledOCR.value; throw ClipError.invalidInput("OCR cancellation ignored") }
+            catch is CancellationError {}
+
             let imageItem = ClipItem(kind: .image, contentHash: ClipItem.hash(png))
             try await repo.insert(imageItem, imageData: png)
             guard let saved = try await repo.items().first(where: { $0.kind == .image }), try await repo.imageData(for: saved) == png else { throw ClipError.corruptData }
             try await repo.clear()
             guard try await repo.count() == 0, try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Images").path).isEmpty else { throw ClipError.storage }
-            print("SELF-TEST PASS: consent, 10 observed copies, own-copy suppression, OTP filter, excluded source, pause/resume, skip-next, SQLite, private pasteboard, image normalization, payload roundtrip, complete deletion.")
+            print("SELF-TEST PASS: consent, 10 observed copies, own-copy suppression, OTP filter, excluded source, pause/resume, skip-next, immediate presentation capture, pending-image privacy cancellation, image recovery, OCR and cancellation, SQLite, private pasteboard, payload roundtrip, complete deletion.")
             return true
         } catch { print("SELF-TEST FAIL: \(error.localizedDescription)"); return false }
     }

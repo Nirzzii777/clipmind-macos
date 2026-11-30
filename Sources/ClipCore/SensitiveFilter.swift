@@ -22,8 +22,9 @@ public struct SensitiveFilter: Sendable {
         let range = NSRange(value.startIndex..<value.endIndex, in: value)
         if Self.regexes.contains(where: { $0.firstMatch(in: value, range: range) != nil }) { return true }
         // A single mixed-character word may be a password. This is intentionally conservative.
-        if (10...256).contains(value.count), !value.contains(where: \.isWhitespace),
-           !value.contains("://"), !value.contains("@"), !value.contains("/"), !value.contains("\\") {
+        let looksLikeEmail = value.range(of: #"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$"#, options: .regularExpression) != nil
+        if (8...256).contains(value.count), !value.contains(where: \.isWhitespace),
+           !value.contains("://"), !looksLikeEmail, !value.contains("/"), !value.contains("\\") {
             let upper = value.contains(where: \.isUppercase), lower = value.contains(where: \.isLowercase)
             let number = value.contains(where: \.isNumber)
             let symbol = value.contains { !$0.isLetter && !$0.isNumber }

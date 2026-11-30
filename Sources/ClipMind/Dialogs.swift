@@ -48,12 +48,13 @@ struct TransformationView: View {
             }
             TextEditor(text: $result).font(.system(size: 13)).scrollContentBackground(.hidden).padding(8)
                 .frame(minHeight: 140).background(Palette.subtle, in: RoundedRectangle(cornerRadius: 8))
+                .disabled(busy)
                 .accessibilityLabel("Результат преобразования, можно отредактировать")
             if let error { Text(error).font(.system(size: 11)).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
                 Text("Оригинал сохранится без изменений").font(.system(size: 10)).foregroundStyle(.tertiary)
                 Spacer()
-                if busy { Button("Отменить") { task?.cancel(); busy = false } }
+                if busy { Button("Отменить") { task?.cancel(); busy = false; allowed = false } }
                 else {
                     Button(item.kind == .image ? "Распознать" : "Выполнить") { run() }
                         .disabled(cloud && !allowed || operation.usesAI && store.settings.aiMode == .off && item.kind != .image)
@@ -78,6 +79,7 @@ struct TransformationView: View {
                 if item.kind == .image { output = try await store.recognizeText(item) }
                 else if !selectedOperation.usesAI { output = selectedOperation.apply(to: item.text ?? "") }
                 else {
+                    guard !store.demo else { throw ClipError.unavailable("В демонстрации доступны офлайн-преобразования и OCR. Подключение AI выполняется в обычном режиме.") }
                     guard mode != .off, mode != .cloud || consented else { throw ClipError.invalidInput("Разреши отправку выбранного текста.") }
                     let request = AIRequest(content: item.text ?? "", operation: selectedOperation)
                     try request.validate()

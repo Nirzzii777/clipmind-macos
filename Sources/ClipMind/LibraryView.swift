@@ -192,6 +192,8 @@ struct LibraryView: View {
                                     .contentShape(Rectangle())
                                     .onTapGesture(count: 2) { store.copy(item) }
                                     .onTapGesture { store.selectedID = item.id }
+                                    .accessibilityAction { store.selectedID = item.id }
+                                    .accessibilityAction(named: Text("Копировать")) { store.copy(item) }
                                     .contextMenu {
                                         Button("Копировать") { store.copy(item, close: false) }
                                         Button(item.pinned ? "Открепить" : "В избранное") { store.togglePin(item) }

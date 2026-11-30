@@ -4,6 +4,7 @@ import Darwin
 @main struct PortableRunner {
     static func main() async {
         let f = SensitiveFilterTests(), t = TransformationTests(), r = RepositoryTests()
+        let a = AuditRegressionTests()
         let checks: [(String, () async throws -> Void)] = [
             ("concealed-types", { f.testRejectsConcealedAndTransientTypes() }),
             ("otp-password", { f.testRejectsOTPsAndLabelledPasswords() }),
@@ -26,7 +27,22 @@ import Darwin
             ("selective-export", { try await r.testSelectiveExportContainsOnlyRequestedText() }),
             ("small-previews-full-export", { try await r.testPreviewsStaySmallAndExportAndPinKeepFullContent() }),
             ("null-roundtrip", { try await r.testEmbeddedNullTextRoundtrip() }),
-            ("search-10000", { try await r.testSearchTenThousandItems() })
+            ("search-10000", { try await r.testSearchTenThousandItems() }),
+            ("short-password-at-symbol", { a.testShortPasswordsWithAtSymbolAreFiltered() }),
+            ("windows-newlines", { a.testWindowsLineEndingsStaySingle() }),
+            ("legacy-privacy-settings", { try a.testLegacySettingsKeepPrivacyRules() }),
+            ("corrupt-settings-fail-closed", { try a.testCorruptSettingsFailClosedAndClampLimits() }),
+            ("settings-roundtrip", { try a.testSettingsRoundTrip() }),
+            ("empty-clear-orphans", { try await a.testFullClearRemovesOrphansEvenWithEmptyDatabase() }),
+            ("conflicting-image-id", { try await a.testConflictingImageIDsDoNotDestroyOriginal() }),
+            ("clear-rejects-late-capture", { try await a.testLateCaptureCannotReappearAfterClear() }),
+            ("recopy-source-order", { try await a.testRecopyUpdatesSourceWithoutGoingBackInTime() }),
+            ("concurrent-storage", { try await a.testConcurrentRepositoriesKeepAttachments() }),
+            ("cloud-response-and-payload", { try await a.testCloudResponseUsesSelectedTextAndAuthorization() }),
+            ("ollama-response-and-unload", { try await a.testOllamaResponseStaysLocalAndUnloadsModel() }),
+            ("ai-error-responses", { await a.testInvalidAndOversizedAIResponsesAreTypedErrors() }),
+            ("ai-cancellation", { await a.testCancelledAIRequestRemainsCancelled() }),
+            ("ai-whitespace", { a.testAIWhitespaceRejected() })
         ]
         for (name, check) in checks {
             let before = PortableAssertions.failures

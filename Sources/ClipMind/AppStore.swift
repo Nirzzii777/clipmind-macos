@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import ClipCore
 import ServiceManagement
-import Vision
 
 enum LibrarySection: String, CaseIterable, Identifiable {
     case history, favorites
@@ -30,6 +29,7 @@ final class AppStore: ObservableObject {
     @Published var isLoading = false
     @Published var shortcutAvailable = true
     @Published var loginStatus = ""
+    @Published var loginNeedsApproval = false
     @Published var transformItem: ClipItem?
     @Published var exportItems: [ClipItem]?
     @Published var editorItem: ClipItem?
@@ -47,6 +47,9 @@ final class AppStore: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var retentionTimer: Timer?
     private let defaults: UserDefaults
+    private var historyGeneration: UInt64 = 0
+    private var refreshGeneration: UInt64 = 0
+    private var pendingCaptureNotice: String?
 
     init(demo: Bool = false) {
         self.demo = demo
@@ -59,7 +62,11 @@ final class AppStore: ObservableObject {
         do { repository = try ContentRepository(root: root) }
         catch { repository = nil; errorMessage = error.localizedDescription }
         monitor.onCapture = { [weak self] item, data in self?.capture(item, image: data) }
-        monitor.onNotice = { [weak self] message in self?.notify(message) }
+        monitor.onNotice = { [weak self] message in
+            guard let self else { return }
+            if self.presentationVisible { self.notify(message) }
+            else { self.pendingCaptureNotice = message }
+        }
         shortcut.onOpen = { [weak self] in self?.onOpen?() }
         if demo {
             settings.hasConsented = true
@@ -69,7 +76,10 @@ final class AppStore: ObservableObject {
             if repository != nil { monitor.configure(settings) }
             updateLoginStatus()
             configureRetention()
-            Task { if let repository { try? await repository.prune(settings: settings) } }
+            Task {
+                do { if let repository { try await repository.prune(settings: settings) } }
+                catch { errorMessage = error.localizedDescription }
+            }
         }
     }
 
@@ -119,12 +129,17 @@ final class AppStore: ObservableObject {
         do {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
-            settings.launchAtLogin = enabled
         } catch { errorMessage = "Не удалось изменить автозапуск. Проверь «Системные настройки → Основные → Объекты входа»." }
         updateLoginStatus()
     }
     func updateLoginStatus() {
-        switch SMAppService.mainApp.status {
+        let status = SMAppService.mainApp.status
+        loginNeedsApproval = status == .requiresApproval
+        if settings.hasConsented {
+            let enabled = status == .enabled || status == .requiresApproval
+            if settings.launchAtLogin != enabled { settings.launchAtLogin = enabled }
+        }
+        switch status {
         case .enabled: loginStatus = "Включён"
         case .requiresApproval: loginStatus = "Разреши в системных настройках «Объекты входа»"
         case .notRegistered: loginStatus = "Выключен"
@@ -132,23 +147,35 @@ final class AppStore: ObservableObject {
         @unknown default: loginStatus = "Проверь системные настройки"
         }
     }
+    func openLoginSettings() { SMAppService.openSystemSettingsLoginItems() }
+
+    private func requiredRepository() throws -> ContentRepository {
+        guard let repository else { throw ClipError.database }
+        return repository
+    }
 
     private func capture(_ item: ClipItem, image: Data?) {
         guard !isClearing else { return }
+        let generation = historyGeneration
         Task {
             do {
-                try await repository?.insert(item, imageData: image)
-                try await repository?.prune(settings: settings)
+                guard generation == historyGeneration, !isClearing else { return }
+                let repository = try requiredRepository()
+                try await repository.insert(item, imageData: image, captureGeneration: generation)
+                guard generation == historyGeneration else { return }
+                try await repository.prune(settings: settings)
                 if presentationVisible { await refresh() }
             } catch { errorMessage = error.localizedDescription }
         }
     }
     func showPresentation() {
         presentationVisible = true
+        if let message = pendingCaptureNotice { pendingCaptureNotice = nil; notify(message) }
         Task { await refresh() }
     }
     func releasePresentation() {
         presentationVisible = false
+        refreshGeneration &+= 1
         refreshTask?.cancel(); imageTask?.cancel()
         selectedImage = nil; selectedFullItem = nil; items = []; selectedID = nil; collections = []
         transformItem = nil; exportItems = nil; editorItem = nil; creatingSnippet = false
@@ -164,28 +191,33 @@ final class AppStore: ObservableObject {
     }
     func refresh() async {
         guard let repository, presentationVisible else { return }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         isLoading = items.isEmpty
         let query = HistoryQuery(search: search, kind: kind, pinnedOnly: section == .favorites, collection: collection)
         do {
             let result = try await repository.items(query, previews: true)
             let count = try await repository.count()
             let groups = try await repository.collections()
-            guard !Task.isCancelled, presentationVisible,
+            guard !Task.isCancelled, presentationVisible, generation == refreshGeneration,
                   search == query.search, kind == query.kind, (section == .favorites) == query.pinnedOnly, collection == query.collection else { return }
             items = result; totalCount = count; collections = groups
             if !result.contains(where: { $0.id == selectedID }) { selectedID = result.first?.id }
-            else { loadSelection() }
+            else { loadSelection(preserveImage: true) }
         } catch { errorMessage = error.localizedDescription }
         isLoading = false
     }
-    private func loadSelection() {
-        imageTask?.cancel(); selectedImage = nil; selectedFullItem = nil
+    private func loadSelection(preserveImage: Bool = false) {
+        imageTask?.cancel()
+        let previousPayload = preserveImage ? selectedFullItem?.payloadName : nil
+        if !preserveImage { selectedImage = nil; selectedFullItem = nil }
         guard let id = selectedID, let repository else { return }
         imageTask = Task {
             do {
                 guard let item = try await repository.item(id), !Task.isCancelled, selectedID == id else { return }
                 selectedFullItem = item
                 guard item.kind == .image else { return }
+                if previousPayload == item.payloadName, selectedImage != nil { return }
                 let data = try await repository.imageData(for: item)
                 guard !Task.isCancelled, selectedID == item.id else { return }
                 selectedImage = NSImage(data: data)
@@ -219,7 +251,7 @@ final class AppStore: ObservableObject {
     func togglePin(_ item: ClipItem) {
         var changed = item; changed.pinned.toggle()
         Task {
-            do { try await repository?.update(changed); await refresh() }
+            do { try await requiredRepository().update(changed); await refresh() }
             catch { errorMessage = error.localizedDescription }
         }
     }
@@ -229,16 +261,17 @@ final class AppStore: ObservableObject {
         }
         guard !SensitiveFilter().rejects(text: text) else { errorMessage = "Шаблон похож на пароль или секрет."; return false }
         do {
+            let repository = try requiredRepository()
             if var existing {
                 existing.collection = String(collection.prefix(80)); existing.pinned = true
-                try await repository?.update(existing)
+                try await repository.update(existing)
             } else {
                 let item = ClipItem(kind: ClipItem.kind(for: text), text: text, contentHash: ClipItem.hash(Data(text.utf8)), pinned: true,
                                     collection: String(collection.prefix(80)), byteCount: text.utf8.count)
-                try await repository?.insert(item)
+                try await repository.insert(item)
                 // Existing matching text should also become a pinned snippet.
-                if var match = try await repository?.item(withHash: item.contentHash) {
-                    match.pinned = true; match.collection = item.collection; try await repository?.update(match)
+                if var match = try await repository.item(withHash: item.contentHash) {
+                    match.pinned = true; match.collection = item.collection; try await repository.update(match)
                 }
             }
             await refresh(); return true
@@ -246,14 +279,21 @@ final class AppStore: ObservableObject {
     }
     func delete(_ item: ClipItem) {
         Task {
-            do { try await repository?.delete(item.id); await refresh() }
+            do { try await requiredRepository().delete(item.id); await refresh() }
             catch { errorMessage = error.localizedDescription }
         }
     }
     func clear(since: Date? = nil) {
+        guard !isClearing else { return }
         isClearing = true
+        historyGeneration &+= 1
+        let generation = historyGeneration
+        monitor.invalidatePendingCaptures()
         Task {
-            do { try await repository?.clear(since: since); monitor.suppressOwnChange(); await refresh(); notify("История очищена") }
+            do {
+                try await requiredRepository().clear(since: since, invalidatingCapturesBefore: generation)
+                monitor.suppressOwnChange(); await refresh(); notify("История очищена")
+            }
             catch { errorMessage = error.localizedDescription }
             isClearing = false
         }
@@ -287,14 +327,7 @@ final class AppStore: ObservableObject {
     }
     func recognizeText(_ item: ClipItem) async throws -> String {
         guard let data = try await repository?.imageData(for: item) else { throw ClipError.corruptData }
-        return try await Task.detached(priority: .utility) {
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate; request.usesLanguageCorrection = true; request.recognitionLanguages = ["ru-RU", "en-US"]
-            try VNImageRequestHandler(data: data).perform([request])
-            let text = request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n") ?? ""
-            guard !text.isEmpty else { throw ClipError.unavailable("На изображении не удалось найти текст.") }
-            return text
-        }.value
+        return try await OCRService.recognize(data)
     }
     private func seedDemo() async {
         let demoItems: [(String, String, Bool, String)] = [

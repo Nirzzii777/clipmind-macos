@@ -28,14 +28,15 @@ public enum TextOperation: String, CaseIterable, Identifiable, Sendable {
         }
     }
     public func apply(to text: String) -> String {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines)
         switch self {
         case .trim:
-            return text.components(separatedBy: .newlines).map {
+            return lines.map {
                 $0.replacingOccurrences(of: #"[\t ]+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
             }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         case .lines:
             var seen = Set<String>()
-            return text.components(separatedBy: .newlines).filter { seen.insert($0).inserted }.joined(separator: "\n")
+            return lines.filter { seen.insert($0).inserted }.joined(separator: "\n")
         case .upper: return text.uppercased()
         case .lower: return text.lowercased()
         default: return text
@@ -48,7 +49,7 @@ public struct AIRequest: Sendable {
     public let operation: TextOperation
     public init(content: String, operation: TextOperation) { self.content = content; self.operation = operation }
     public func validate() throws {
-        guard !content.isEmpty, content.utf8.count <= 32_000 else {
+        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, content.utf8.count <= 32_000 else {
             throw ClipError.invalidInput("Для AI выбери текст до 32 КБ.")
         }
         guard !SensitiveFilter().rejects(text: content) else {
@@ -61,13 +62,51 @@ public protocol AIProvider: Sendable {
     func complete(_ request: AIRequest) async throws -> String
 }
 
+public struct AIHTTPResponse: Sendable {
+    public let data: Data
+    public let statusCode: Int
+    public init(data: Data, statusCode: Int) { self.data = data; self.statusCode = statusCode }
+}
+
+public protocol AIHTTPTransport: Sendable {
+    func send(_ request: URLRequest, limit: Int) async throws -> AIHTTPResponse
+}
+
+public struct URLSessionAITransport: AIHTTPTransport {
+    public init() {}
+    public func send(_ request: URLRequest, limit: Int) async throws -> AIHTTPResponse {
+        guard limit > 0 else { throw ClipError.invalidInput("Лимит ответа должен быть положительным.") }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil; config.httpCookieStorage = nil; config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 60; config.timeoutIntervalForResource = 60
+        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ClipError.unavailable("API не вернул ответ.") }
+        guard (200...299).contains(http.statusCode) else {
+            return AIHTTPResponse(data: Data(), statusCode: http.statusCode)
+        }
+        guard response.expectedContentLength <= limit else { throw ClipError.unavailable("Ответ модели больше лимита 2 МБ.") }
+        var data = Data(); data.reserveCapacity(min(limit, 32768))
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            guard data.count < limit else { throw ClipError.unavailable("Ответ модели больше лимита 2 МБ.") }
+            data.append(byte)
+        }
+        return AIHTTPResponse(data: data, statusCode: http.statusCode)
+    }
+}
+
 public struct HTTPAIProvider: AIProvider {
     public let mode: AIMode
     public let endpoint: String
     public let model: String
     public let apiKey: String
-    public init(mode: AIMode, endpoint: String, model: String, apiKey: String = "") {
+    private let transport: any AIHTTPTransport
+    public init(mode: AIMode, endpoint: String, model: String, apiKey: String = "", transport: any AIHTTPTransport = URLSessionAITransport()) {
         self.mode = mode; self.endpoint = endpoint; self.model = model; self.apiKey = apiKey
+        self.transport = transport
     }
     public func complete(_ request: AIRequest) async throws -> String {
         try request.validate()
@@ -93,16 +132,12 @@ public struct HTTPAIProvider: AIProvider {
         req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if mode == .cloud { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil; config.httpCookieStorage = nil; config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw ClipError.unavailable("API не вернул ответ.") }
-        guard (200...299).contains(http.statusCode) else {
-            throw ClipError.unavailable(http.statusCode == 429 ? "Лимит запросов исчерпан. Попробуй позже." : "API вернул ошибку \(http.statusCode). Проверь модель и ключ.")
+        let response = try await transport.send(req, limit: 2_000_000)
+        guard (200...299).contains(response.statusCode) else {
+            throw ClipError.unavailable(response.statusCode == 429 ? "Лимит запросов исчерпан. Попробуй позже." : "API вернул ошибку \(response.statusCode). Проверь модель и ключ.")
         }
-        guard data.count < 2_000_000, let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard response.data.count <= 2_000_000,
+              let json = (try? JSONSerialization.jsonObject(with: response.data)) as? [String: Any] else {
             throw ClipError.unavailable("Модель вернула некорректный ответ.")
         }
         let result: String?

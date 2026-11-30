@@ -81,8 +81,10 @@ final class PasteboardMonitor {
     private var observation: NSObjectProtocol?
     private var wakeObservation: NSObjectProtocol?
     private var inFlight = 0
+    private var captureEpoch: UInt64 = 0
+    private var pendingWaiters: [CheckedContinuation<Void, Never>] = []
     private let sourceProvider: () -> (String?, String?)
-    var settings = ClipSettings()
+    private(set) var settings = ClipSettings()
     var skipNext = false
     var onCapture: ((ClipItem, Data?) -> Void)?
     var onNotice: ((String) -> Void)?
@@ -101,6 +103,11 @@ final class PasteboardMonitor {
         }
     }
     func configure(_ settings: ClipSettings) {
+        if self.settings.hasConsented != settings.hasConsented || self.settings.paused != settings.paused ||
+            self.settings.saveImages != settings.saveImages || self.settings.filterSecrets != settings.filterSecrets ||
+            self.settings.excludedApps != settings.excludedApps || self.settings.maxImageMB != settings.maxImageMB {
+            invalidatePendingCaptures()
+        }
         self.settings = settings
         if !settings.hasConsented || settings.paused { stop(); lastChange = pasteboard.changeCount; return }
         if timer == nil { lastChange = pasteboard.changeCount; schedule(interval: 0.9) }
@@ -113,7 +120,13 @@ final class PasteboardMonitor {
         timer.tolerance = interval * 0.2
         RunLoop.main.add(timer, forMode: .common); self.timer = timer
     }
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() { timer?.invalidate(); timer = nil; invalidatePendingCaptures() }
+    func invalidatePendingCaptures() { captureEpoch &+= 1; lastChange = pasteboard.changeCount }
+    func prepareForPresentation() { poll() }
+    func waitForPendingCaptures() async {
+        if inFlight == 0 { return }
+        await withCheckedContinuation { pendingWaiters.append($0) }
+    }
     func suppressOwnChange() { lastChange = pasteboard.changeCount }
     func poll() {
         guard settings.hasConsented, !settings.paused else { return }
@@ -138,11 +151,19 @@ final class PasteboardMonitor {
             let limit = max(1, settings.maxImageMB) * 1024 * 1024
             guard data.count <= limit else { onNotice?("Изображение больше лимита \(settings.maxImageMB) МБ"); return }
             inFlight += 1
+            let epoch = captureEpoch
             Task {
+                defer {
+                    inFlight -= 1
+                    if inFlight == 0 {
+                        let waiters = pendingWaiters; pendingWaiters.removeAll()
+                        for waiter in waiters { waiter.resume() }
+                    }
+                }
                 let result = await Task.detached(priority: .utility) { Self.normalizedPNG(data, limit: limit) }.value
-                inFlight -= 1
                 // Recheck privacy settings after the background conversion.
-                guard self.settings.hasConsented, !self.settings.paused, !self.settings.excludedApps.contains(bundle ?? "") else { return }
+                guard epoch == captureEpoch, self.settings.hasConsented, !self.settings.paused,
+                      self.settings.saveImages, !self.settings.excludedApps.contains(bundle ?? "") else { return }
                 guard let result else { onNotice?("Изображение слишком большое или не поддерживается"); return }
                 let item = ClipItem(kind: .image, contentHash: ClipItem.hash(result), capturedAt: captured,
                                     sourceBundleID: bundle, sourceName: source, byteCount: result.count)

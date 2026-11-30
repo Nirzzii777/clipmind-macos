@@ -21,7 +21,8 @@ else
     cp "$BIN_DIR/ClipMind" "$APP/Contents/MacOS/ClipMind"
 fi
 cp "$PROJECT_DIR/Resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$PROJECT_DIR/LICENSE" "$APP/Contents/Resources/LICENSE"
 swift "$PROJECT_DIR/Scripts/GenerateIcon.swift" "$APP/Contents/Resources"
-codesign --force --deep --sign - "$APP"
+codesign --force --sign - "$APP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$PROJECT_DIR/dist/ClipMind-macOS.zip"
 echo "Готово: $APP"

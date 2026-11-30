@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusItem.button?.toolTip = "ClipMind · \(store.settings.shortcut.title)"
         statusObservation = store.$settings.receive(on: RunLoop.main).sink { [weak self] settings in
             guard let self else { return }
-            let paused = !settings.hasConsented || settings.paused
+            let paused = !settings.hasConsented || settings.paused || self.store.repository == nil
             self.statusItem.button?.image = NSImage(systemSymbolName: paused ? "pause.rectangle" : "square.on.square", accessibilityDescription: "ClipMind — \(self.store.statusTitle)")
             self.statusItem.button?.toolTip = "ClipMind · \(self.store.statusTitle) · \(settings.shortcut.title)"
         }
@@ -106,6 +106,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showWindow(); return true
     }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if let store, !store.demo { store.updateLoginStatus() }
+    }
 
     private func createWindow() -> NSPanel {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 680),
@@ -124,6 +127,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return panel
     }
     private func showWindow() {
+        // Flush the latest copy while its source app is still frontmost.
+        if !store.demo { store.monitor.prepareForPresentation() }
         if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousApp = NSWorkspace.shared.frontmostApplication
         }
@@ -133,12 +138,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window?.makeKeyAndOrderFront(nil)
         NotificationCenter.default.post(name: .clipMindFocusSearch, object: nil)
     }
-    private func hideWindow() {
+    private func hideWindow(restoreFocus: Bool = true) {
         window?.orderOut(nil)
         store.releasePresentation()
         // Release the entire SwiftUI view tree and its image/text caches in the background.
         window?.contentView = nil; window?.delegate = nil; window = nil
-        previousApp?.activate(options: [])
+        if restoreFocus { previousApp?.activate(options: []) }
+        previousApp = nil
     }
     private func toggleWindow() {
         if window?.isVisible == true, window?.isKeyWindow == true { hideWindow() }
@@ -201,7 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Delay through AppKit's responder transition, so sheets and menus can attach first.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.window?.isKeyWindow == false, self.window?.attachedSheet == nil, NSApp.modalWindow == nil, !self.menuShowing else { return }
-            self.hideWindow()
+            self.hideWindow(restoreFocus: false)
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

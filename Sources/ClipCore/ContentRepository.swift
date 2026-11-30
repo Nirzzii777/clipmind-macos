@@ -1,13 +1,31 @@
 import Foundation
 import CSQLite
+import Darwin
 
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+private final class RepositoryFileLock {
+    private let descriptor: Int32
+    init(root: URL) throws {
+        descriptor = Darwin.open(root.appendingPathComponent(".storage-lock").path, O_CREAT | O_RDWR, mode_t(0o600))
+        guard descriptor >= 0 else { throw ClipError.storage }
+    }
+    func lock() throws {
+        while flock(descriptor, LOCK_EX) != 0 {
+            if errno != EINTR { throw ClipError.storage }
+        }
+    }
+    func unlock() { _ = flock(descriptor, LOCK_UN) }
+    deinit { Darwin.close(descriptor) }
+}
 
 /// SQLite and attachment work run on this actor, away from the UI thread.
 public actor ContentRepository {
     private let db: OpaquePointer
     public nonisolated let root: URL
     private let payloads: URL
+    private let storageLock: RepositoryFileLock
+    private var minimumCaptureGeneration: UInt64 = 0
 
     public init(root: URL) throws {
         self.root = root
@@ -15,6 +33,12 @@ public actor ContentRepository {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(at: payloads, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: payloads.path)
+        let storageLock = try RepositoryFileLock(root: root)
+        self.storageLock = storageLock
+        try storageLock.lock()
+        defer { storageLock.unlock() }
         var pointer: OpaquePointer?
         let path = root.appendingPathComponent("History.sqlite").path
         guard sqlite3_open_v2(path, &pointer, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
@@ -48,22 +72,30 @@ public actor ContentRepository {
             """
             guard sqlite3_exec(pointer, sql, nil, nil, nil) == SQLITE_OK else { throw ClipError.database }
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-            // Files written just before a crash are not referenced by committed rows.
-            var stmt: OpaquePointer?
-            var referenced = Set<String>()
-            if sqlite3_prepare_v2(pointer, "SELECT payload FROM items WHERE payload IS NOT NULL", -1, &stmt, nil) == SQLITE_OK {
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    if let s = sqlite3_column_text(stmt, 0) { referenced.insert(String(cString: s)) }
-                }
-            }
-            sqlite3_finalize(stmt)
-            for url in try fm.contentsOfDirectory(at: payloads, includingPropertiesForKeys: nil) where !referenced.contains(url.lastPathComponent) {
-                try fm.removeItem(at: url)
-            }
+            try Self.removeOrphans(db: pointer, payloads: payloads)
         } catch { sqlite3_close(pointer); throw error }
     }
 
     deinit { sqlite3_close(db) }
+
+    private static func removeOrphans(db: OpaquePointer, payloads: URL) throws {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT payload FROM items WHERE payload IS NOT NULL", -1, &stmt, nil) == SQLITE_OK,
+              let stmt else { throw ClipError.database }
+        defer { sqlite3_finalize(stmt) }
+        var referenced = Set<String>()
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
+            if let value = sqlite3_column_text(stmt, 0) { referenced.insert(String(cString: value)) }
+            step = sqlite3_step(stmt)
+        }
+        // A failed query must never be treated as an empty database during cleanup.
+        guard step == SQLITE_DONE else { throw ClipError.database }
+        for url in try FileManager.default.contentsOfDirectory(at: payloads, includingPropertiesForKeys: nil)
+            where !referenced.contains(url.lastPathComponent) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
 
     private func statement(_ sql: String) throws -> OpaquePointer {
         var result: OpaquePointer?
@@ -85,24 +117,39 @@ public actor ContentRepository {
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw ClipError.database }
     }
 
-    public func insert(_ item: ClipItem, imageData: Data? = nil) throws {
+    public func insert(_ item: ClipItem, imageData: Data? = nil, captureGeneration: UInt64? = nil) throws {
+        if let captureGeneration, captureGeneration < minimumCaptureGeneration { return }
+        try storageLock.lock(); defer { storageLock.unlock() }
         // Deduplicate by content across the history, preserving pin and collection.
-        let existing = try statement("UPDATE items SET captured=? WHERE hash=?")
-        sqlite3_bind_double(existing, 1, item.capturedAt.timeIntervalSince1970); bind(item.contentHash, 2, existing)
-        do { try finish(existing) } catch { sqlite3_finalize(existing); throw error }
-        sqlite3_finalize(existing)
-        if sqlite3_changes(db) > 0 { return }
+        if var existing = try self.item(withHash: item.contentHash) {
+            if item.capturedAt >= existing.capturedAt {
+                existing.capturedAt = item.capturedAt
+                existing.sourceBundleID = item.sourceBundleID ?? existing.sourceBundleID
+                existing.sourceName = item.sourceName ?? existing.sourceName
+                let stmt = try statement("UPDATE items SET captured=?, source_bundle=?, source_name=?, search_text=? WHERE id=?")
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_double(stmt, 1, existing.capturedAt.timeIntervalSince1970)
+                bind(existing.sourceBundleID, 2, stmt); bind(existing.sourceName, 3, stmt)
+                bind(Self.searchText(existing), 4, stmt); bind(existing.id.uuidString, 5, stmt)
+                try finish(stmt)
+            }
+            return
+        }
         var savedURL: URL?
         var payload: String?
         if item.kind == .image {
             guard let imageData, !imageData.isEmpty else { throw ClipError.invalidInput("Пустое изображение.") }
-            payload = item.id.uuidString + ".png"
+            // A conflicting item ID must not overwrite an existing item's attachment.
+            payload = UUID().uuidString + ".png"
             let url = payloads.appendingPathComponent(payload!)
             do {
                 try imageData.write(to: url, options: [.atomic])
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
                 savedURL = url
-            } catch { throw ClipError.storage }
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            } catch {
+                if let savedURL { try? FileManager.default.removeItem(at: savedURL) }
+                throw ClipError.storage
+            }
         }
         do {
             let stmt = try statement("INSERT INTO items(id,kind,content,payload,hash,captured,source_bundle,source_name,pinned,collection,bytes,search_text) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -156,11 +203,14 @@ public actor ContentRepository {
     public func item(withHash hash: String) throws -> ClipItem? {
         let stmt = try statement("SELECT id FROM items WHERE hash=?"); defer { sqlite3_finalize(stmt) }
         bind(hash, 1, stmt)
-        guard sqlite3_step(stmt) == SQLITE_ROW, let id = string(stmt, 0).flatMap(UUID.init(uuidString:)) else { return nil }
+        let step = sqlite3_step(stmt)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW, let id = string(stmt, 0).flatMap(UUID.init(uuidString:)) else { throw ClipError.database }
         return try item(id)
     }
 
     public func update(_ item: ClipItem) throws {
+        try storageLock.lock(); defer { storageLock.unlock() }
         guard var full = try self.item(item.id) else { return }
         full.pinned = item.pinned; full.collection = item.collection
         let stmt = try statement("UPDATE items SET pinned=?, collection=?, search_text=? WHERE id=?")
@@ -174,7 +224,12 @@ public actor ContentRepository {
         let stmt = try statement("SELECT DISTINCT collection FROM items WHERE collection != '' AND pinned=1 ORDER BY collection")
         defer { sqlite3_finalize(stmt) }
         var names: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW { if let name = string(stmt, 0) { names.append(name) } }
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
+            if let name = string(stmt, 0) { names.append(name) }
+            step = sqlite3_step(stmt)
+        }
+        guard step == SQLITE_DONE else { throw ClipError.database }
         return names
     }
 
@@ -195,8 +250,13 @@ public actor ContentRepository {
         let stmt = try statement("SELECT payload FROM items WHERE " + clause)
         for (i, b) in bindings.enumerated() { bind(b, Int32(i + 1), stmt) }
         var files: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW { if let name = string(stmt, 0) { files.append(name) } }
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
+            if let name = string(stmt, 0) { files.append(name) }
+            step = sqlite3_step(stmt)
+        }
         sqlite3_finalize(stmt)
+        guard step == SQLITE_DONE else { throw ClipError.database }
         let del = try statement("DELETE FROM items WHERE " + clause)
         for (i, b) in bindings.enumerated() { bind(b, Int32(i + 1), del) }
         do { try finish(del) } catch { sqlite3_finalize(del); throw error }
@@ -211,14 +271,25 @@ public actor ContentRepository {
         sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
     }
 
-    public func delete(_ id: UUID) throws { try deleteMatching("id=?", bindings: [id.uuidString]) }
-    public func clear(since: Date? = nil) throws {
+    public func delete(_ id: UUID) throws {
+        try storageLock.lock(); defer { storageLock.unlock() }
+        try deleteMatching("id=?", bindings: [id.uuidString])
+    }
+    public func clear(since: Date? = nil, invalidatingCapturesBefore generation: UInt64? = nil) throws {
+        if let generation { minimumCaptureGeneration = max(minimumCaptureGeneration, generation) }
+        try storageLock.lock(); defer { storageLock.unlock() }
         if let since { try deleteMatching("captured >= ?", bindings: [String(since.timeIntervalSince1970)]) }
-        else { try deleteMatching("1=1") }
+        else {
+            try deleteMatching("1=1")
+            // Also clean leftovers after an interrupted or failed attachment deletion.
+            try Self.removeOrphans(db: db, payloads: payloads)
+            sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+        }
     }
     public func prune(settings: ClipSettings, now: Date = Date()) throws {
+        try storageLock.lock(); defer { storageLock.unlock() }
         let cutoff = now.addingTimeInterval(-Double(max(1, settings.retentionDays)) * 86400).timeIntervalSince1970
-        try deleteMatching("pinned=0 AND (captured < ? OR id IN (SELECT id FROM items WHERE pinned=0 ORDER BY captured DESC LIMIT -1 OFFSET ?))",
+        try deleteMatching("pinned=0 AND (captured < ? OR id IN (SELECT id FROM items WHERE pinned=0 ORDER BY captured DESC, id LIMIT -1 OFFSET ?))",
                            bindings: [String(cutoff), String(max(1, settings.maxItems))])
     }
     public func export(_ items: [ClipItem]) throws -> Data {
